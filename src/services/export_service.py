@@ -1,238 +1,243 @@
-"""学生数据导出服务（v1.0）
+"""学生成果加分登记表导出服务（v2.0）
 
-使用 openpyxl 生成带层次分组（Column Grouping / Outline）的 Excel 文件。
-支持：
-  - 多级表头（根据 TemplateCategory 树结构生成合并表头）
-  - 列分组/大纲折叠（按分类层级设置 Excel Outline Level）
-  - 基础信息列 + 评分分类列 + 扩展信息列
+使用 openpyxl 生成固定版式的「信息学院推荐免试攻读硕士学位研究生成果加分登记表」，
+与参考样例保持一致：
+  - 标题行 + 4 行多级表头（固定合并单元格）
+  - 每个学生一个纵向区块，基础信息列纵向合并
+  - 两个独立的加分列表（学术专长 L-T / 综合表现 U-AC）按顶层分类区分
+
+数据映射（后端模型可用字段有限，缺失字段留空）：
+  - 序号=自动编号；姓名=full_name；学号=username 前缀；所在专业=major；联系电话=phone
+  - 项目=template_name（已通过的申请）；自评加分=apply_score；学院核定加分=gain_score
+  - 系 / 性别 / 身份证号 / CET4 / CET6 / 推免绩点 / 换算成绩 / 获奖时间 / 奖项级别
+    / 个人或集体 / 第几作者 / 加分依据 / 综合成绩 / 排名 等字段后端暂无数据源，留空。
 
 设计决策：
-  - 后端生成 Excel（openpyxl 支持完整的 Outline/Grouping 功能）
-  - 前端 xlsx (SheetJS CE) 不支持列分组，因此将导出逻辑迁移到后端
+  - 两个板块按「顶层分类」区分：sort_order 最小的顶层分类归入学术专长（L-T），
+    次之的顶层分类归入综合表现（U-AC）。若分类树顶层顺序与预期不符，调整 sort_order 即可。
 """
 from __future__ import annotations
 
 import io
-from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional, Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 
 from openpyxl import Workbook
 from openpyxl.styles import (
-    Font, PatternFill, Alignment, Border, Side, numbers
+    Font, Alignment, Border, Side,
 )
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models import User, TemplateCategory
+from src.models.application import Application, ApplicationStatus
 
 
 # ════════════════════════════════════════════════════════════════════════
-# 样式常量
+# 常量
 # ════════════════════════════════════════════════════════════════════════
 
-HEADER_FILL = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
-HEADER_FONT = Font(name="微软雅黑", size=10, bold=True, color="FFFFFF")
-SUBHEADER_FILL = PatternFill(start_color="D6E4F0", end_color="D6E4F0", fill_type="solid")
-SUBHEADER_FONT = Font(name="微软雅黑", size=10, bold=True, color="1F4E79")
-LEAF_HEADER_FILL = PatternFill(start_color="E9EFF7", end_color="E9EFF7", fill_type="solid")
-LEAF_HEADER_FONT = Font(name="微软雅黑", size=10, bold=True, color="2D5A8E")
-DATA_FONT = Font(name="微软雅黑", size=10)
+TITLE = "信息学院推荐免试攻读硕士学位研究生成果加分登记表"
+
+# 列号常量（1 起）
+COL_SEQ = 1           # A  序号
+COL_DEPT = 2          # B  系
+COL_MAJOR = 3         # C  所在专业
+COL_STUDENT_ID = 4    # D  学号
+COL_NAME = 5          # E  姓名
+COL_GENDER = 6        # F  性别
+COL_ID_CARD = 7       # G  身份证号码
+COL_CET4 = 8          # H  CET4成绩
+COL_CET6 = 9          # I  CET6成绩
+COL_GPA = 10          # J  推免绩点(满分4分)
+COL_CONVERTED = 11    # K  换算后的成绩(满分100分)
+
+# 学术专长（L-T）
+COL_ACD_PROJECT = 12  # L  项目
+COL_ACD_TIME = 13     # M  获奖时间
+COL_ACD_LEVEL = 14    # N  奖项级别
+COL_ACD_TYPE = 15     # O  个人或集体奖项
+COL_ACD_AUTHOR = 16   # P  集体奖项中第几作者/参赛者
+COL_ACD_SELF = 17     # Q  自评加分
+COL_ACD_BASIS = 18    # R  加分依据
+COL_ACD_SCORE = 19    # S  学院核定加分
+COL_ACD_TOTAL = 20    # T  学院核定总分
+
+# 综合表现（U-AC）
+COL_PERF_PROJECT = 21  # U  项目
+COL_PERF_TIME = 22     # V  获奖时间
+COL_PERF_LEVEL = 23    # W  奖项级别
+COL_PERF_TYPE = 24     # X  个人或集体奖项
+COL_PERF_AUTHOR = 25   # Y  集体奖项中第几作者/参赛者
+COL_PERF_SELF = 26     # Z  自评加分
+COL_PERF_BASIS = 27    # AA 加分依据
+COL_PERF_SCORE = 28    # AB 学院核定加分
+COL_PERF_TOTAL = 29    # AC 学院核定总分
+
+COL_ASSESS_TOTAL = 30  # AD 考核综合成绩总分
+COL_FINAL_SCORE = 31   # AE 综合成绩
+COL_FINAL_RANK = 32    # AF 综合成绩排名
+COL_MAJOR_RANK = 33    # AG 专业成绩排名
+COL_RANK_COUNT = 34    # AH 排名人数
+COL_PHONE = 35         # AI 学生联系电话
+
+COL_LAST = COL_PHONE   # 最后一列（AI）
+
+# 表头行数（标题 1 行 + 表头 3 行 = 数据从第 5 行开始）
+HEADER_ROWS = 4
+DATA_START_ROW = HEADER_ROWS + 1
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 样式常量（与参考样例一致：宋体 11，无底色，黑色细边框）
+# ════════════════════════════════════════════════════════════════════════
+
+TITLE_FONT = Font(name="方正小标宋简体", size=11)
+HEADER_FONT = Font(name="宋体", size=11)
+DATA_FONT = Font(name="宋体", size=11)
 THIN_BORDER = Border(
-    left=Side(style="thin", color="B4C6E7"),
-    right=Side(style="thin", color="B4C6E7"),
-    top=Side(style="thin", color="B4C6E7"),
-    bottom=Side(style="thin", color="B4C6E7"),
+    left=Side(style="thin", color="000000"),
+    right=Side(style="thin", color="000000"),
+    top=Side(style="thin", color="000000"),
+    bottom=Side(style="thin", color="000000"),
 )
 CENTER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
-LEFT_ALIGN = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-# 评分列默认宽度
-SCORE_COL_WIDTH = 12
-# 基础信息列默认宽度
-BASIC_COL_WIDTH = 14
-
-
-# ════════════════════════════════════════════════════════════════════════
-# 列定义工具
-# ════════════════════════════════════════════════════════════════════════
-
-BASIC_FIELD_DEFS: Dict[str, Dict[str, Any]] = {
-    "fullName":       {"label": "姓名", "width": 10},
-    "studentId":      {"label": "学号", "width": 16},
-    "major":          {"label": "专业", "width": 16},
-    "grade":          {"label": "年级", "width": 8},
-    "enrollmentYear": {"label": "入学年份", "width": 10},
-    "graduationYear": {"label": "毕业年份", "width": 10},
-    "phone":          {"label": "手机号", "width": 14},
+# 列宽（参考样例显式设置的宽度 + 其余列给可读的默认值）
+COL_WIDTHS: Dict[int, float] = {
+    COL_SEQ: 9,
+    COL_DEPT: 12,
+    COL_MAJOR: 14,
+    COL_STUDENT_ID: 16,
+    COL_NAME: 10,
+    COL_GENDER: 6,
+    COL_ID_CARD: 22.9,
+    COL_CET4: 9,
+    COL_CET6: 9,
+    COL_GPA: 11,
+    COL_CONVERTED: 14.4,
+    COL_ACD_PROJECT: 22,
+    COL_ACD_TIME: 12,
+    COL_ACD_LEVEL: 14,
+    COL_ACD_TYPE: 10,
+    COL_ACD_AUTHOR: 12,
+    COL_ACD_SELF: 9,
+    COL_ACD_BASIS: 14,
+    COL_ACD_SCORE: 9,
+    COL_ACD_TOTAL: 9,
+    COL_PERF_PROJECT: 37.2,
+    COL_PERF_TIME: 14.6,
+    COL_PERF_LEVEL: 9,
+    COL_PERF_TYPE: 10,
+    COL_PERF_AUTHOR: 10,
+    COL_PERF_SELF: 9,
+    COL_PERF_BASIS: 38,
+    COL_PERF_SCORE: 20.1,
+    COL_PERF_TOTAL: 9,
+    COL_ASSESS_TOTAL: 9,
+    COL_FINAL_SCORE: 18.2,
+    COL_FINAL_RANK: 9,
+    COL_MAJOR_RANK: 9,
+    COL_RANK_COUNT: 9,
+    COL_PHONE: 19.6,
 }
 
-GRADE_LABEL_MAP = {1: "大一", 2: "大二", 3: "大三", 4: "大四", 5: "大五"}
 
+# ════════════════════════════════════════════════════════════════════════
+# 工具函数
+# ════════════════════════════════════════════════════════════════════════
 
-def _get_grade_label(grade: Optional[int]) -> str:
-    if grade is None:
+def _to_number(value) -> Any:
+    """Decimal/数值 → float（用于写入 Excel 单元格），None → 空字符串"""
+    if value is None:
         return ""
-    return GRADE_LABEL_MAP.get(grade, f"年级{grade}")
+    return float(value)
+
+
+def _merge_vertical(ws: Worksheet, start_row: int, end_row: int, col: int) -> None:
+    """纵向合并某列的 [start_row, end_row] 区间（单行时跳过）。"""
+    if end_row > start_row:
+        ws.merge_cells(
+            start_row=start_row, start_column=col,
+            end_row=end_row, end_column=col,
+        )
+
+
+def _apply_grid_style(
+    ws: Worksheet,
+    min_row: int,
+    min_col: int,
+    max_row: int,
+    max_col: int,
+) -> None:
+    """对指定区域应用细边框 + 居中对齐 + 数据字体。"""
+    for r in range(min_row, max_row + 1):
+        for c in range(min_col, max_col + 1):
+            cell = ws.cell(row=r, column=c)
+            cell.border = THIN_BORDER
+            cell.font = DATA_FONT
+            cell.alignment = CENTER_ALIGN
 
 
 # ════════════════════════════════════════════════════════════════════════
-# 分类树列头构建
+# 分类树映射
 # ════════════════════════════════════════════════════════════════════════
 
-class ColumnHeaderPlan:
-    """描述导出 Excel 的列头结构。
-
-    - leaf_columns: 叶子列列表（按导出顺序），每项含 {key, label, category_id, depth, path_ids}
-    - max_depth: 分类树的最大嵌套深度（用于确定表头行数）
-    - top_level_groups: 顶级分组信息
-    """
-
-    def __init__(self):
-        self.leaf_columns: List[Dict[str, Any]] = []
-        self.max_depth: int = 0
-        self.top_level_groups: List[Dict[str, Any]] = []
-
-
-def _build_header_plan(
-    basic_keys: List[str],
-    score_category_ids: List[int],
-    extra_field_specs: List[Dict[str, Any]],
-    all_categories: List[TemplateCategory],
-    column_order: Optional[List[Dict[str, str]]] = None,
-) -> ColumnHeaderPlan:
-    """根据选中的列和分类树构建列头计划。
-
-    Args:
-        basic_keys: 选中的基础信息字段 key 列表
-        score_category_ids: 选中的评分分类 ID 列表
-        extra_field_specs: 选中的扩展字段 [{id, name}, ...]
-        all_categories: 全量激活的分类 ORM 列表
-        column_order: 可选列排序 [{source, key}, ...]，用于按前端拖拽顺序排列列
+def _build_category_maps(
+    categories: List[TemplateCategory],
+) -> Tuple[Dict[int, int], Optional[int], Optional[int]]:
+    """构建分类 → 顶层分类映射，并确定学术专长 / 综合表现对应的顶层分类 ID。
 
     Returns:
-        ColumnHeaderPlan 包含叶子列和层级信息
+        (root_map, academic_root_id, performance_root_id)
+        - root_map: {category_id: root_id}，root_id 为该分类的最顶层祖先
+        - academic_root_id: sort_order 最小的顶层分类（归入学术专长 L-T）
+        - performance_root_id: sort_order 次小的顶层分类（归入综合表现 U-AC）
     """
-    plan = ColumnHeaderPlan()
+    cat_map: Dict[int, TemplateCategory] = {c.id: c for c in categories}
 
-    # 构建分类映射
-    cat_map: Dict[int, TemplateCategory] = {c.id: c for c in all_categories}
-
-    # 计算每个节点的深度（从根开始）
-    def calc_depth(cat_id: int, depth: int = 0) -> int:
-        cat = cat_map.get(cat_id)
-        if cat is None or cat.parent_id is None:
-            return depth
-        return calc_depth(cat.parent_id, depth + 1)
-
-    # 获取从根到该节点的路径 ID 列表
-    def get_path_ids(cat_id: int) -> List[int]:
-        path = []
-        current_id = cat_id
-        while current_id is not None:
-            cat = cat_map.get(current_id)
+    def find_root(cat_id: Optional[int]) -> Optional[int]:
+        current = cat_id
+        seen = set()
+        while current is not None:
+            if current in seen:  # 防御循环引用
+                return None
+            seen.add(current)
+            cat = cat_map.get(current)
             if cat is None:
-                break
-            path.insert(0, current_id)
-            current_id = cat.parent_id
-        return path
+                return None
+            if cat.parent_id is None:
+                return cat.id
+            current = cat.parent_id
+        return None
 
-    # 1) 基础信息列（depth=0，无层级分组）
-    for key in basic_keys:
-        if key in BASIC_FIELD_DEFS:
-            plan.leaf_columns.append({
-                "key": key,
-                "label": BASIC_FIELD_DEFS[key]["label"],
-                "source": "basic",
-                "category_id": None,
-                "depth": 0,
-                "path_ids": [key],  # 用 key 作唯一路径标识
-                "width": BASIC_FIELD_DEFS[key].get("width", BASIC_COL_WIDTH),
-            })
+    root_map = {cat_id: find_root(cat_id) for cat_id in cat_map}
 
-    # 2) 评分分类列（根据树结构计算 depth 和 path）
-    for cat_id in score_category_ids:
-        cat = cat_map.get(cat_id)
-        if cat is None:
-            continue
-        depth = calc_depth(cat_id)
-        path_ids = get_path_ids(cat_id)
-        plan.max_depth = max(plan.max_depth, depth)
-        plan.leaf_columns.append({
-            "key": f"score_{cat_id}",
-            "label": f"{cat.name}(分)",
-            "source": "score",
-            "category_id": cat_id,
-            "depth": depth,
-            "path_ids": path_ids,
-            "width": SCORE_COL_WIDTH,
-        })
+    # 顶层分类（parent_id is None），按 sort_order、id 排序
+    roots = [c for c in categories if c.parent_id is None]
+    roots.sort(key=lambda c: ((c.sort_order if c.sort_order is not None else 0), c.id))
 
-    # 3) 扩展信息列（depth=0）
-    for spec in extra_field_specs:
-        fid = spec.get("id")
-        fname = spec.get("name", f"字段{fid}")
-        plan.leaf_columns.append({
-            "key": f"extra_{fid}",
-            "label": fname,
-            "source": "extra",
-            "category_id": None,
-            "depth": 0,
-            "path_ids": [f"extra_{fid}"],
-            "width": 14,
-        })
-
-    # 计算总最大深度
-    plan.max_depth = max(plan.max_depth, 0)
-
-    # ── 若提供了 column_order，按指定顺序重排 leaf_columns ──
-    if column_order:
-        ordered: List[Dict[str, Any]] = []
-        remaining = list(plan.leaf_columns)
-        for entry in column_order:
-            source = entry.get("source", "")
-            key = entry.get("key", "")
-            # 找到匹配的列
-            idx = next(
-                (i for i, c in enumerate(remaining) if c["source"] == source and c["key"] == key),
-                None,
-            )
-            if idx is not None:
-                ordered.append(remaining.pop(idx))
-        # 追加未被 column_order 覆盖的列（防御性）
-        ordered.extend(remaining)
-        plan.leaf_columns = ordered
-
-    # 收集顶级分组信息（用于设置列分组）
-    _collect_group_info(plan, cat_map)
-
-    return plan
+    academic_root_id = roots[0].id if roots else None
+    performance_root_id = roots[1].id if len(roots) > 1 else None
+    return root_map, academic_root_id, performance_root_id
 
 
-def _collect_group_info(plan: ColumnHeaderPlan, cat_map: Dict[int, TemplateCategory]) -> None:
-    """收集评分列的层级分组信息，用于生成多级表头和列分组。"""
-    # 找到所有评分列的路径，按深度组织
-    score_cols = [c for c in plan.leaf_columns if c["source"] == "score"]
-    if not score_cols:
-        return
+def _section_of(
+    category_id: Optional[int],
+    root_map: Dict[int, int],
+    performance_root_id: Optional[int],
+) -> str:
+    """判断申请所属板块。
 
-    # 收集每个深度层级上的唯一节点
-    depth_nodes: Dict[int, Dict[int, Dict[str, Any]]] = {}
-    for col in score_cols:
-        for d_idx, node_id in enumerate(col["path_ids"]):
-            if d_idx not in depth_nodes:
-                depth_nodes[d_idx] = {}
-            if node_id not in depth_nodes[d_idx]:
-                cat = cat_map.get(node_id)
-                depth_nodes[d_idx][node_id] = {
-                    "id": node_id,
-                    "name": cat.name if cat else str(node_id),
-                    "depth": d_idx,
-                }
-
-    plan._depth_nodes = depth_nodes
+    规则：顶层分类 == 综合表现顶层 → "performance"，其余（含 NULL 分类、超出两个顶层）
+    一律归入 "academic"，避免数据丢失。
+    """
+    root = root_map.get(category_id) if category_id is not None else None
+    if performance_root_id is not None and root == performance_root_id:
+        return "performance"
+    return "academic"
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -240,32 +245,21 @@ def _collect_group_info(plan: ColumnHeaderPlan, cat_map: Dict[int, TemplateCateg
 # ════════════════════════════════════════════════════════════════════════
 
 class ExportService:
-    """学生数据导出服务"""
+    """学生成果加分登记表导出服务"""
 
     @staticmethod
     async def export_students(
         db: AsyncSession,
         *,
-        basic_keys: List[str],
-        score_category_ids: List[int],
-        extra_field_specs: List[Dict[str, Any]],
         filters: Dict[str, Any],
-        column_order: Optional[List[Dict[str, str]]] = None,
     ) -> io.BytesIO:
-        """生成带分层分组的 Excel 文件，返回 BytesIO 流。
+        """生成固定版式的登记表 Excel，返回 BytesIO 流。
 
         Args:
             db: 数据库会话
-            basic_keys: 基础信息字段 key 列表
-            score_category_ids: 评分分类 ID 列表
-            extra_field_specs: 扩展字段 [{id, name}, ...]
             filters: 筛选条件 {major, grade, enrollmentYear, graduationYear, excludedStudentIds}
-            column_order: 可选列排序 [{source: "basic"|"score"|"extra", key: "..."}]
-
-        Returns:
-            包含 Excel 文件内容的 BytesIO 流
         """
-        # 1. 加载分类树
+        # 1. 加载分类树，确定学术专长 / 综合表现顶层分类
         result = await db.execute(
             select(TemplateCategory).where(
                 TemplateCategory.is_active == True,
@@ -277,26 +271,41 @@ class ExportService:
             )
         )
         all_categories = list(result.scalars().all())
+        root_map, _academic_root_id, performance_root_id = _build_category_maps(all_categories)
 
-        # 2. 构建列头计划（若提供 column_order，则按指定顺序排列叶子列）
-        header_plan = _build_header_plan(
-            basic_keys, score_category_ids, extra_field_specs, all_categories,
-            column_order=column_order,
-        )
-
-        # 3. 查询学生数据
+        # 2. 查询学生
         users = await ExportService._query_students(db, filters)
+
+        # 3. 查询已通过（PASSED）的申请
+        user_ids = [u.id for u in users]
+        applications = await ExportService._query_passed_applications(db, user_ids)
+
+        # 按用户分组，并拆分为学术专长 / 综合表现两个列表
+        apps_by_user: Dict[int, Tuple[List[Application], List[Application]]] = {}
+        for app in applications:
+            academic, performance = apps_by_user.setdefault(app.user_id, ([], []))
+            if _section_of(app.category_id, root_map, performance_root_id) == "performance":
+                performance.append(app)
+            else:
+                academic.append(app)
 
         # 4. 生成 Excel
         wb = Workbook()
         ws = wb.active
-        ws.title = "学生数据"
+        ws.title = "成果加分登记表"
 
-        ExportService._write_headers(ws, header_plan)
-        ExportService._write_data(ws, header_plan, users, all_categories, extra_field_specs)
-        ExportService._apply_formatting(ws, header_plan, len(users))
+        ExportService._apply_column_widths(ws)
+        ExportService._write_headers(ws)
+        last_row = ExportService._write_data(ws, users, apps_by_user)
 
-        # 5. 输出到 BytesIO
+        # 5. 全局网格样式（表头 + 数据区）+ 标题字体
+        _apply_grid_style(ws, 1, COL_SEQ, last_row, COL_LAST)
+        for col in range(COL_SEQ, COL_LAST + 1):
+            ws.cell(row=1, column=col).font = TITLE_FONT
+        ws.row_dimensions[1].height = 30
+        ws.row_dimensions[HEADER_ROWS].height = 72
+
+        # 6. 输出到 BytesIO
         output = io.BytesIO()
         wb.save(output)
         output.seek(0)
@@ -332,218 +341,176 @@ class ExportService:
         return users
 
     @staticmethod
-    def _write_headers(ws: Worksheet, plan: ColumnHeaderPlan) -> None:
-        """写入多级表头（含合并单元格）和列分组。
+    async def _query_passed_applications(
+        db: AsyncSession,
+        user_ids: List[int],
+    ) -> List[Application]:
+        """查询指定学生已通过的申请。"""
+        if not user_ids:
+            return []
+        result = await db.execute(
+            select(Application)
+            .where(
+                Application.user_id.in_(user_ids),
+                Application.status == ApplicationStatus.PASSED.value,
+            )
+            .order_by(Application.user_id.asc(), Application.id.asc())
+        )
+        return list(result.scalars().all())
 
-        表头结构（从上到下）：
-          - 第 1..N 行：评分列的多级分类名称（合并单元格）
-          - 第 N+1 行：叶子列名（评分列 + 基础 + 扩展）
+    @staticmethod
+    def _apply_column_widths(ws: Worksheet) -> None:
+        """设置列宽。"""
+        for col, width in COL_WIDTHS.items():
+            ws.column_dimensions[get_column_letter(col)].width = width
+
+    @staticmethod
+    def _write_headers(ws: Worksheet) -> None:
+        """写入标题行 + 4 行多级表头（含固定合并单元格）。
+
+        表头结构（与参考样例一致）：
+          - R1：标题（A1:AI1）
+          - R2：顶层列（序号/系/专业/学号/姓名/性别/身份证/CET4/CET6 纵向 A2:A4..I2:I4；
+                学业综合成绩 J2:K3；考核综合成绩 L2:AD2；
+                综合成绩/排名/人数/电话 AE2:AE4..AI2:AI4）
+          - R3：学术专长 L3:S3；综合表现 U3:AB3；考核综合成绩总分 AD3:AD4
+          - R4：叶子列名
         """
-        max_depth = plan.max_depth
-        # 总分表头行数 = 分类层级深度
-        header_rows = max(1, max_depth)
+        # (单元格行, 单元格列, 文本, 合并区域(start_row, start_col, end_row, end_col) 或 None)
+        header_cells = [
+            # 标题
+            (1, COL_SEQ, TITLE, (1, COL_SEQ, 1, COL_LAST)),
+            # 第 2 行（基础信息纵向合并至第 4 行）
+            (2, COL_SEQ, "序号", (2, COL_SEQ, 4, COL_SEQ)),
+            (2, COL_DEPT, "系", (2, COL_DEPT, 4, COL_DEPT)),
+            (2, COL_MAJOR, "所在专业", (2, COL_MAJOR, 4, COL_MAJOR)),
+            (2, COL_STUDENT_ID, "学号", (2, COL_STUDENT_ID, 4, COL_STUDENT_ID)),
+            (2, COL_NAME, "姓名", (2, COL_NAME, 4, COL_NAME)),
+            (2, COL_GENDER, "性别", (2, COL_GENDER, 4, COL_GENDER)),
+            (2, COL_ID_CARD, "身份证号码", (2, COL_ID_CARD, 4, COL_ID_CARD)),
+            (2, COL_CET4, "CET4成绩", (2, COL_CET4, 4, COL_CET4)),
+            (2, COL_CET6, "CET6成绩", (2, COL_CET6, 4, COL_CET6)),
+            (2, COL_GPA, "学业综合成绩（80%）", (2, COL_GPA, 3, COL_CONVERTED)),
+            (2, COL_ACD_PROJECT, "考核综合成绩（20%）", (2, COL_ACD_PROJECT, 2, COL_ASSESS_TOTAL)),
+            (2, COL_FINAL_SCORE, "综合成绩", (2, COL_FINAL_SCORE, 4, COL_FINAL_SCORE)),
+            (2, COL_FINAL_RANK, "综合成绩排名", (2, COL_FINAL_RANK, 4, COL_FINAL_RANK)),
+            (2, COL_MAJOR_RANK, "专业成绩排名", (2, COL_MAJOR_RANK, 4, COL_MAJOR_RANK)),
+            (2, COL_RANK_COUNT, "排名人数", (2, COL_RANK_COUNT, 4, COL_RANK_COUNT)),
+            (2, COL_PHONE, "学生联系电话", (2, COL_PHONE, 4, COL_PHONE)),
+            # 第 3 行
+            (3, COL_ACD_PROJECT, "学术专长成绩（12%）", (3, COL_ACD_PROJECT, 3, COL_ACD_SCORE)),
+            (3, COL_PERF_PROJECT, "综合表现加分（8%）", (3, COL_PERF_PROJECT, 3, COL_PERF_SCORE)),
+            (3, COL_ASSESS_TOTAL, "考核综合成绩总分", (3, COL_ASSESS_TOTAL, 4, COL_ASSESS_TOTAL)),
+            # 第 4 行（叶子列名）
+            (4, COL_GPA, "推免绩点(满分4分)", None),
+            (4, COL_CONVERTED, "换算后的成绩\n(满分100分)", None),
+            (4, COL_ACD_PROJECT, "项目（请填写全称，勿用简称）", None),
+            (4, COL_ACD_TIME, "获奖时间（奖状或公示材料落款时间）", None),
+            (4, COL_ACD_LEVEL, "奖项级别", None),
+            (4, COL_ACD_TYPE, "个人或集体奖项", None),
+            (4, COL_ACD_AUTHOR, "集体奖项中第几作者/参赛者", None),
+            (4, COL_ACD_SELF, "自评加分", None),
+            (4, COL_ACD_BASIS, "加分依据", None),
+            (4, COL_ACD_SCORE, "学院核定加分", None),
+            (4, COL_ACD_TOTAL, "学院核定总分", None),
+            (4, COL_PERF_PROJECT, "项目", None),
+            (4, COL_PERF_TIME, "获奖时间", None),
+            (4, COL_PERF_LEVEL, "奖项级别", None),
+            (4, COL_PERF_TYPE, "个人或集体奖项", None),
+            (4, COL_PERF_AUTHOR, "集体奖项中第几作者/参赛者", None),
+            (4, COL_PERF_SELF, "自评加分", None),
+            (4, COL_PERF_BASIS, "加分依据", None),
+            (4, COL_PERF_SCORE, "学院核定加分", None),
+            (4, COL_PERF_TOTAL, "学院核定总分", None),
+        ]
 
-        score_cols = [c for c in plan.leaf_columns if c["source"] == "score"]
-
-        # ── 计算评分列的起始列号 ──
-        basic_count = len([c for c in plan.leaf_columns if c["source"] == "basic"])
-        score_start_col = basic_count + 1  # 1-indexed
-
-        # ── 写入分类层级表头（仅评分列）──
-        if score_cols and max_depth > 0:
-            cat_map: Dict[int, Any] = {}
-            # 从 plan._depth_nodes 取分类信息
-            depth_nodes = getattr(plan, '_depth_nodes', {})
-
-            for depth in range(max_depth):
-                row = depth + 1  # 1-indexed
-                nodes_at_depth = depth_nodes.get(depth, {})
-
-                # 对评分列进行分组：相邻且同 parent 的列合并
-                col_offset = score_start_col
-                i = 0
-                while i < len(score_cols):
-                    col = score_cols[i]
-                    path_ids = col["path_ids"]
-                    node_id = path_ids[depth] if depth < len(path_ids) else None
-
-                    if node_id is None:
-                        # 没有这个深度的节点，跳过
-                        i += 1
-                        col_offset += 1
-                        continue
-
-                    # 找到所有连续的同节点列
-                    j = i
-                    while j < len(score_cols):
-                        next_path = score_cols[j]["path_ids"]
-                        next_node = next_path[depth] if depth < len(next_path) else None
-                        if next_node == node_id:
-                            j += 1
-                        else:
-                            break
-
-                    # 合并单元格（如果 span > 1）
-                    span = j - i
-                    node_name = nodes_at_depth.get(node_id, {}).get("name", str(node_id))
-
-                    if span > 1:
-                        ws.merge_cells(
-                            start_row=row, start_column=col_offset,
-                            end_row=row, end_column=col_offset + span - 1
-                        )
-
-                    cell = ws.cell(row=row, column=col_offset, value=node_name)
-                    cell.font = SUBHEADER_FONT
-                    cell.fill = SUBHEADER_FILL
-                    cell.alignment = CENTER_ALIGN
-                    cell.border = THIN_BORDER
-
-                    # 设置列分组（Outline Level）
-                    outline_level = depth + 1
-                    for c_idx in range(col_offset, col_offset + span):
-                        col_letter = get_column_letter(c_idx)
-                        if ws.column_dimensions[col_letter].outline_level is None or \
-                           ws.column_dimensions[col_letter].outline_level < outline_level:
-                            ws.column_dimensions[col_letter].outline_level = outline_level
-                            # 默认折叠第二层及以下
-                            if depth >= 1:
-                                ws.column_dimensions[col_letter].hidden = False
-
-                    i = j
-                    col_offset += span
-
-        # ── 写入叶子列名行 ──
-        leaf_row = max_depth + 1 if score_cols and max_depth > 0 else 1
-        for col_idx, col in enumerate(plan.leaf_columns):
-            cell_col = col_idx + 1
-            cell = ws.cell(row=leaf_row, column=cell_col, value=col["label"])
-            cell.font = LEAF_HEADER_FONT if col["source"] == "score" else HEADER_FONT
-            cell.fill = LEAF_HEADER_FILL if col["source"] == "score" else HEADER_FILL
+        for row, col, value, merge in header_cells:
+            cell = ws.cell(row=row, column=col, value=value)
+            cell.font = HEADER_FONT
             cell.alignment = CENTER_ALIGN
             cell.border = THIN_BORDER
-            # 设置列宽
-            ws.column_dimensions[get_column_letter(cell_col)].width = col.get("width", 14)
-
-            # 评分列 Outline Level
-            if col["source"] == "score":
-                score_depth = col.get("depth", 0)
-                if score_depth > 0:
-                    col_letter = get_column_letter(cell_col)
-                    # 子列至少设为 depth 级别的 outline（父级表头已设 depth+1）
-                    current = ws.column_dimensions[col_letter].outline_level or 0
-                    ws.column_dimensions[col_letter].outline_level = max(current, score_depth)
-
-        # ── 如果有多行表头，合并基础/扩展列的表头（垂直合并）──
-        if leaf_row > 1:
-            for col_idx, col in enumerate(plan.leaf_columns):
-                if col["source"] in ("basic", "extra"):
-                    cell_col = col_idx + 1
-                    if leaf_row > 1:
-                        ws.merge_cells(
-                            start_row=1, start_column=cell_col,
-                            end_row=leaf_row, end_column=cell_col
-                        )
-                        # 重新写第一行单元格样式
-                        cell_top = ws.cell(row=1, column=cell_col)
-                        cell_top.font = HEADER_FONT
-                        cell_top.fill = HEADER_FILL
-                        cell_top.alignment = CENTER_ALIGN
-                        cell_top.border = THIN_BORDER
+            if merge is not None:
+                ws.merge_cells(
+                    start_row=merge[0], start_column=merge[1],
+                    end_row=merge[2], end_column=merge[3],
+                )
 
     @staticmethod
     def _write_data(
         ws: Worksheet,
-        plan: ColumnHeaderPlan,
         users: List[User],
-        all_categories: List[TemplateCategory],
-        extra_field_specs: List[Dict[str, Any]],
-    ) -> None:
-        """写入学生数据行。"""
-        header_rows = max(1, plan.max_depth + 1 if any(
-            c["source"] == "score" for c in plan.leaf_columns
-        ) and plan.max_depth > 0 else 1)
+        apps_by_user: Dict[int, Tuple[List[Application], List[Application]]],
+    ) -> int:
+        """写入学生数据区块，返回最后一行行号。
 
-        # 构建分类 ID→name 映射
-        cat_map = {c.id: c for c in all_categories}
+        每个学生占用一个纵向区块（行数 = max(学术专长条数, 综合表现条数, 1)）：
+          - 基础信息列（A-I）+ J/K + T/AC/AD + AE-AI 纵向合并
+          - 学术专长逐行写入 L-T，综合表现逐行写入 U-AC
+        """
+        row = DATA_START_ROW
+        for seq, user in enumerate(users, start=1):
+            academic, performance = apps_by_user.get(user.id, ([], []))
+            block_rows = max(len(academic), len(performance), 1)
+            end_row = row + block_rows - 1
 
-        for row_idx, user in enumerate(users):
-            row = header_rows + 1 + row_idx  # 1-indexed, skip headers
+            # ── 基础信息（A-I）──
+            student_id = User.extract_student_id(user.username or "") or ""
+            basic_values = {
+                COL_SEQ: seq,
+                COL_DEPT: "",                        # 系：无数据源，留空
+                COL_MAJOR: user.major or "",
+                COL_STUDENT_ID: student_id,
+                COL_NAME: user.full_name or "",
+                COL_GENDER: "",                      # 性别：无数据源，留空
+                COL_ID_CARD: "",                     # 身份证：无数据源，留空
+                COL_CET4: "",                        # CET4：无数据源，留空
+                COL_CET6: "",                        # CET6：无数据源，留空
+            }
+            for col, value in basic_values.items():
+                ws.cell(row=row, column=col, value=value)
 
-            # 提取学号
-            student_id = User.extract_student_id(user.username) or ""
+            # 联系电话
+            ws.cell(row=row, column=COL_PHONE, value=user.phone or "")
 
-            for col_idx, col in enumerate(plan.leaf_columns):
-                cell_col = col_idx + 1
-                cell = ws.cell(row=row, column=cell_col)
-                cell.font = DATA_FONT
-                cell.border = THIN_BORDER
-                cell.alignment = CENTER_ALIGN if col["source"] != "basic" else LEFT_ALIGN
+            # 基础信息列 + 学业成绩（J/K）纵向合并
+            for col in range(COL_SEQ, COL_CET6 + 1):
+                _merge_vertical(ws, row, end_row, col)
+            _merge_vertical(ws, row, end_row, COL_GPA)
+            _merge_vertical(ws, row, end_row, COL_CONVERTED)
 
-                if col["source"] == "basic":
-                    key = col["key"]
-                    if key == "fullName":
-                        cell.value = user.full_name or ""
-                    elif key == "studentId":
-                        cell.value = student_id
-                    elif key == "major":
-                        cell.value = user.major or ""
-                    elif key == "grade":
-                        cell.value = _get_grade_label(user.grade)
-                    elif key == "enrollmentYear":
-                        cell.value = user.enrollment_year or ""
-                    elif key == "graduationYear":
-                        cell.value = user.graduation_year or ""
-                    elif key == "phone":
-                        cell.value = user.phone or ""
+            # ── 学术专长（L-T）──
+            for i, app in enumerate(academic):
+                r = row + i
+                ws.cell(row=r, column=COL_ACD_PROJECT, value=app.template_name or "")
+                ws.cell(row=r, column=COL_ACD_SELF, value=_to_number(app.apply_score))
+                ws.cell(row=r, column=COL_ACD_SCORE, value=_to_number(app.gain_score))
 
-                elif col["source"] == "score":
-                    cat_id = col["category_id"]
-                    score_info = user.score_info or {}
-                    scores = score_info.get("scores", {})
-                    cat_score = scores.get(str(cat_id), {})
-                    score_val = cat_score.get("score")
-                    if score_val is not None:
-                        cell.value = float(score_val)
-                        cell.number_format = '0.00'
-                    else:
-                        cell.value = "-"
-                    cell.alignment = CENTER_ALIGN
+            # ── 综合表现（U-AC）──
+            for i, app in enumerate(performance):
+                r = row + i
+                ws.cell(row=r, column=COL_PERF_PROJECT, value=app.template_name or "")
+                ws.cell(row=r, column=COL_PERF_SELF, value=_to_number(app.apply_score))
+                ws.cell(row=r, column=COL_PERF_SCORE, value=_to_number(app.gain_score))
 
-                elif col["source"] == "extra":
-                    field_id = None
-                    for spec in extra_field_specs:
-                        if f"extra_{spec['id']}" == col["key"]:
-                            field_id = spec["id"]
-                            break
-                    if field_id is not None:
-                        extra_info = user.extra_info or {}
-                        val = extra_info.get(f"f_{field_id}", "")
-                        cell.value = val if val is not None else ""
-                    else:
-                        cell.value = ""
+            # ── 学院核定总分 / 考核综合成绩总分 ──
+            academic_total = sum((a.gain_score for a in academic), Decimal("0"))
+            performance_total = sum((a.gain_score for a in performance), Decimal("0"))
+            assess_total = academic_total + performance_total
 
-    @staticmethod
-    def _apply_formatting(
-        ws: Worksheet,
-        plan: ColumnHeaderPlan,
-        student_count: int,
-    ) -> None:
-        """应用最终格式化：冻结窗格、自动筛选、打印设置。"""
-        header_rows = max(1, plan.max_depth + 1 if any(
-            c["source"] == "score" for c in plan.leaf_columns
-        ) and plan.max_depth > 0 else 1)
+            ws.cell(row=row, column=COL_ACD_TOTAL, value=_to_number(academic_total))
+            ws.cell(row=row, column=COL_PERF_TOTAL, value=_to_number(performance_total))
+            ws.cell(row=row, column=COL_ASSESS_TOTAL, value=_to_number(assess_total))
 
-        # 冻结表头
-        ws.freeze_panes = ws.cell(row=header_rows + 1, column=1)
+            # 汇总列（T / AC / AD）+ 综合成绩/排名/电话（AE-AI）纵向合并
+            for col in (
+                COL_ACD_TOTAL, COL_PERF_TOTAL, COL_ASSESS_TOTAL,
+                COL_FINAL_SCORE, COL_FINAL_RANK, COL_MAJOR_RANK, COL_RANK_COUNT, COL_PHONE,
+            ):
+                _merge_vertical(ws, row, end_row, col)
 
-        # 自动筛选
-        total_cols = len(plan.leaf_columns)
-        if total_cols > 0:
-            ws.auto_filter.ref = f"A{header_rows}:{get_column_letter(total_cols)}{header_rows + student_count}"
+            row = end_row + 1
 
-        # 启用列分组折叠按钮（默认显示折叠按钮）
-        ws.sheet_properties.outlinePr.summaryRight = False  # 折叠按钮在右侧
+        return row - 1
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -552,18 +519,7 @@ class ExportService:
 
 async def generate_export_excel(
     db: AsyncSession,
-    basic_keys: List[str],
-    score_category_ids: List[int],
-    extra_field_specs: List[Dict[str, Any]],
     filters: Dict[str, Any],
-    column_order: Optional[List[Dict[str, str]]] = None,
 ) -> io.BytesIO:
-    """便捷函数：生成导出 Excel 并返回 BytesIO。"""
-    return await ExportService.export_students(
-        db,
-        basic_keys=basic_keys,
-        score_category_ids=score_category_ids,
-        extra_field_specs=extra_field_specs,
-        filters=filters,
-        column_order=column_order,
-    )
+    """便捷函数：生成成果加分登记表 Excel 并返回 BytesIO。"""
+    return await ExportService.export_students(db, filters=filters)

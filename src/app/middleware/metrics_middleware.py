@@ -25,6 +25,13 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 
+# ============== 兼容性垫片 ==============
+# `multiprocess_mode` kwarg 在 prometheus-client 0.21.0 才加入。
+# 老版本（>=0.20.0, <0.21.0）需要兜底——用 inspect 在 import 时探测一次即可。
+import inspect
+_HAS_MULTIPROC_MODE = "multiprocess_mode" in inspect.signature(Counter.__init__).parameters
+
+
 # ============== 指标定义（模块级单例） ==============
 
 # 走 RED 方法：Rate / Errors / Duration
@@ -38,8 +45,14 @@ REQ_COUNT = Counter(
     "http_requests_total",
     "HTTP 请求总数",
     labelnames=("method", "path", "status"),
-    # 多 worker 模式：所有 worker 累加，而不是各自取最大值
-    multiprocess_mode="livesum",
+    # multiprocess_mode="livesum"：多 worker 模式下只累加活进程，避免 worker 重启后旧值污染
+    # ⚠️ 该参数需要 prometheus-client >= 0.21.0
+    # 见 docs/dewu/04-multi-worker-pitfall.md
+    **(
+        {"multiprocess_mode": "livesum"}
+        if _HAS_MULTIPROC_MODE
+        else {}
+    ),
 )
 
 

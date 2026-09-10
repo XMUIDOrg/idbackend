@@ -35,10 +35,12 @@ scrape_configs:
           instance: idprom-self
 
   # ──────────────────────────────────────────
-  # 节点机器指标（可选：装 node-exporter 后启用）
+  # 节点机器指标（如需开启，去掉下面注释并启动 node-exporter 服务）
   # ──────────────────────────────────────────
   # - job_name: node
+  #   scrape_interval: 15s
   #   static_configs:
   #     - targets: ["host.docker.internal:9100"]
   #       labels:
   #         instance: server-223.109.49.63
+  #         env: production

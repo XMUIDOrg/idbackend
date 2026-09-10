@@ -31,3 +31,8 @@ ENV/
 tmp/
 temp/
 k6
+
+# 运行时数据卷（Prometheus / Grafana / Postgres / Redis / MinIO 持久化）
+prometheus/data/
+grafana/data/
+docker-data/

@@ -49,5 +49,7 @@ simpleeval>=1.0.0
 nh3>=0.2.17
 
 # Observability（Prometheus + Grafana）
-prometheus-client>=0.20.0
+# ⚠️ multiprocess_mode 参数要求 prometheus-client >= 0.21.0
+# 见 src/app/middleware/metrics_middleware.py 兼容性垫片
+prometheus-client>=0.21.0
 prometheus-fastapi-instrumentator>=7.0.0

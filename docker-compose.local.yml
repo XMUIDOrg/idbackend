@@ -21,6 +21,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
     networks:
       - idnetwork
 
@@ -33,6 +34,13 @@ services:
     volumes:
       - ./docker-data/redis/data:/data
     command: redis-server --requirepass zhouchenhui --appendonly yes
+    healthcheck:
+      # PING 返回 PONG 才算健康
+      test: ["CMD", "redis-cli", "-a", "zhouchenhui", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - idnetwork
 
@@ -49,12 +57,20 @@ services:
       MINIO_ROOT_USER: zhouch
       MINIO_ROOT_PASSWORD: zhouchenhui
     command: server /data --console-address ":9001"
+    healthcheck:
+      # MinIO 自带 mc ready 子命令，可用于健康检查
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     networks:
       - idnetwork
 
   # ============== 可观测性层（Prometheus + Grafana） ==============
   # 部署理由：和基础设施同层、同生命周期、都需持久化；
   # 不进入 idbackend 的 CI/CD 流程，配置变更走单独的脚本。
+  # 宿主机器指标后续如需再加 node-exporter；当前只监控 idbackend 自身。
 
   idprom:
     image: prom/prometheus:latest
@@ -63,35 +79,62 @@ services:
     ports:
       - "9090:9090"
     volumes:
-      # 配置：宿主机 ./docker-data/prometheus/prometheus.yml
-      - ./docker-data/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
-      # 数据：宿主机 ./docker-data/prometheus/data（保留 30 天）
-      - ./docker-data/prometheus/data:/prometheus
+      # 配置：宿主机 ./prometheus/prometheus.yml
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      # 数据：宿主机 ./prometheus/data（保留 30 天）
+      - ./prometheus/data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=30d"
       - "--web.console.libraries=/usr/share/prometheus/console_libraries"
       - "--web.console.templates=/usr/share/prometheus/consoles"
+      # 让 prometheus 自带的 /-/ready 端点返回 200，便于外部健康检查
+      - "--web.enable-lifecycle"
+    extra_hosts:
+      # 把宿主机 127.0.0.1 映射为 host.docker.internal，便于 scrape idbackend
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - idnetwork
 
   idgrafana:
     image: grafana/grafana:latest
     container_name: idgrafana
+    # Grafana 容器内进程以 UID 472 运行；不指 user，会强制容器内是 root 启动后切到 grafana，
+    # 但如果挂载目录 root:root 拥有，启动期 mkdir plugins 就会 EPERM 死循环重启。
+    # 直接以 472 启动最稳。注意：本地仓库目录也要 chown 到 472（首次部署一次性操作）。
+    user: "472:472"
     restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: admin
       GF_USERS_ALLOW_SIGN_UP: "false"
+      # 启动后默认加载我们提供的 dashboards
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
     volumes:
-      # 配置：宿主机 ./docker-data/grafana/provisioning（自动加载数据源/Dashboard）
-      - ./docker-data/grafana/provisioning:/etc/grafana/provisioning
-      # 数据：宿主机 ./docker-data/grafana/data（用户/Dashboard/数据源状态）
-      - ./docker-data/grafana/data:/var/lib/grafana
+      # 配置：宿主机 ./grafana/provisioning（自动加载数据源 / Dashboard provider）
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      # 看板 JSON：宿主机 ./grafana/dashboards
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+      # 数据：宿主机 ./grafana/data（用户 / Dashboard 状态 / 数据源状态）
+      - ./grafana/data:/var/lib/grafana
     depends_on:
-      - idprom
+      idprom:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     networks:
       - idnetwork
 

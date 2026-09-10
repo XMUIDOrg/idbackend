@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: 'idbackend-dashboards'
+    orgId: 1
+    folder: 'idbackend'
+    type: file
+    disableDeletion: false
+    # Grafana 容器内路径，对应 docker-compose 挂载的 ./docker-data/grafana/dashboards
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: true
